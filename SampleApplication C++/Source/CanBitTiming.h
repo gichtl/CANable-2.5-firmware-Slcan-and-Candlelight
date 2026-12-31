@@ -15,71 +15,114 @@ public:
         uint32_t actualSP;   // in Promille, z.B. 875 = 87,5 %
     };
 
-    CanBitTiming(uint32_t canfd = 0, uint32_t fclk = 0, uint32_t baud = 0, uint32_t sp = 0)
-        : m_fd(canfd), m_fclk(fclk), m_baud(baud), m_sp(sp) {}
+    CanBitTiming(uint32_t fclk = 0, uint32_t arbitrationBaud = 0, uint32_t arbitrationSP = 0,
+                 uint32_t dataBaud = 0, uint32_t dataSP = 0)
+        : m_fclk(fclk), m_arbitrationBaud(arbitrationBaud), m_arbitrationSP(arbitrationSP),
+          m_dataBaud(dataBaud), m_dataSP(dataSP) {}
 
-    void set(uint32_t canfd, uint32_t fclk, uint32_t baud, uint32_t sp)
+    void set(uint32_t fclk, uint32_t arbitrationBaud, uint32_t arbitrationSP,
+             uint32_t dataBaud, uint32_t dataSP)
     {
-        m_fd = canfd; m_fclk = fclk; m_baud = baud; m_sp = sp;
+        m_fclk = fclk;
+        m_arbitrationBaud = arbitrationBaud;
+        m_arbitrationSP = arbitrationSP;
+        m_dataBaud = dataBaud;
+        m_dataSP = dataSP;
     }
 
-    bool calculate(Result& result)
+    bool calculate(Result& arbitrationResult, Result& dataResult) const
     {
-        if (m_baud == 0)
+        if (m_arbitrationBaud == 0 || m_dataBaud == 0)
             return false;
 
-        uint64_t bestBaudError = UINT64_MAX;
-        uint32_t bestSPError = UINT32_MAX;
-        bool found = false;
+        const uint32_t firstCommonBRP =
+            (BRP_MIN[0] > BRP_MIN[1]) ? BRP_MIN[0] : BRP_MIN[1];
+        const uint32_t lastCommonBRP =
+            (BRP_MAX[0] < BRP_MAX[1]) ? BRP_MAX[0] : BRP_MAX[1];
 
-        for (uint32_t brp = BRP_MIN[m_fd]; brp <= BRP_MAX[m_fd]; ++brp)
+        for (uint32_t brp = firstCommonBRP; brp <= lastCommonBRP; ++brp)
         {
-            const uint64_t denominator = uint64_t(brp) * m_baud;
-            const uint32_t ntq = (uint64_t(m_fclk) + denominator / 2) / denominator;
-            if (ntq < 10)
+            Result arbitrationCandidate;
+            Result dataCandidate;
+            if (calculateOne(brp, false, m_arbitrationBaud, m_arbitrationSP,
+                             arbitrationCandidate) &&
+                calculateOne(brp, true, m_dataBaud, m_dataSP, dataCandidate))
+            {
+                arbitrationResult = arbitrationCandidate;
+                dataResult = dataCandidate;
+                return true;
+            }
+        }
+
+        bool arbitrationFound = false;
+        for (uint32_t brp = BRP_MIN[0]; brp <= BRP_MAX[0]; ++brp)
+        {
+            if (calculateOne(brp, false, m_arbitrationBaud, m_arbitrationSP, arbitrationResult))
+            {
+                arbitrationFound = true;
+                break;
+            }
+        }
+
+        bool dataFound = false;
+        for (uint32_t brp = BRP_MIN[1]; brp <= BRP_MAX[1]; ++brp)
+        {
+            if (calculateOne(brp, true, m_dataBaud, m_dataSP, dataResult))
+            {
+                dataFound = true;
+                break;
+            }
+        }
+
+        return arbitrationFound && dataFound;
+    }
+
+private:
+    uint32_t m_fclk;
+    uint32_t m_arbitrationBaud;
+    uint32_t m_arbitrationSP;
+    uint32_t m_dataBaud;
+    uint32_t m_dataSP;
+
+    bool calculateOne(uint32_t brp, bool canfd, uint32_t baud, uint32_t sp,
+                      Result& result) const
+    {
+        const uint32_t mode = canfd ? 1 : 0;
+        const uint64_t denominator = uint64_t(brp) * baud;
+        const uint32_t ntq = (uint64_t(m_fclk) + denominator / 2) / denominator;
+        if (ntq < 10)
+            return false;
+
+        bool found = false;
+        uint32_t bestSPError = UINT32_MAX;
+
+        for (uint32_t seg2 = SEG2_MIN[mode]; seg2 <= SEG2_MAX[mode]; ++seg2)
+        {
+            if (seg2 >= ntq - 1)
                 continue;
 
-            for (uint32_t seg2 = SEG2_MIN[m_fd]; seg2 <= SEG2_MAX[m_fd]; ++seg2)
+            const uint32_t seg1 = ntq - 1 - seg2;
+            if (seg1 < SEG1_MIN[mode] || seg1 > SEG1_MAX[mode])
+                continue;
+
+            const uint64_t divisor = uint64_t(brp) * ntq;
+            const uint32_t actualBaud = m_fclk / divisor;
+            const uint32_t actualSP = ((1 + seg1) * 1000 + ntq / 2) / ntq;
+            const uint32_t spError = (actualSP > sp) ? actualSP - sp : sp - actualSP;
+
+            if (!found || spError < bestSPError)
             {
-                if (seg2 >= ntq - 1)
-                    continue;
-
-                const uint32_t seg1 = ntq - 1 - seg2;
-                if (seg1 < SEG1_MIN[m_fd] || seg1 > SEG1_MAX[m_fd])
-                    continue;
-
-                const uint64_t divisor = uint64_t(brp) * ntq;
-                const uint64_t targetClock = uint64_t(m_baud) * divisor;
-                const uint64_t baudError = (m_fclk > targetClock) ? m_fclk - targetClock : targetClock - m_fclk;
-
-                const uint32_t actualBaud = m_fclk / divisor;
-                const uint32_t actualSP = ((1 + seg1) * 1000 + ntq / 2) / ntq;
-                const uint32_t spError = (actualSP > m_sp) ? actualSP - m_sp : m_sp - actualSP;
-
-                if (!found ||
-                    baudError < bestBaudError ||
-                    (baudError == bestBaudError && spError < bestSPError))
-                {
-                    found = true;
-                    bestBaudError = baudError;
-                    bestSPError = spError;
-
-                    result.brp = brp;
-                    result.seg1 = seg1;
-                    result.seg2 = seg2;
-                    result.actualBaud = actualBaud;
-                    result.actualSP = actualSP;
-                }
+                found = true;
+                bestSPError = spError;
+                result.brp = brp;
+                result.seg1 = seg1;
+                result.seg2 = seg2;
+                result.actualBaud = actualBaud;
+                result.actualSP = actualSP;
             }
         }
         return found;
     }
-
-private:
-    uint32_t m_fd;
-    uint32_t m_fclk;
-    uint32_t m_baud;
-    uint32_t m_sp;
 
     /*
      * Diese Grenzen müssen ggf. an den

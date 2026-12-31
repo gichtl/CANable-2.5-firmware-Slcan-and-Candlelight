@@ -184,17 +184,18 @@ void CandlelightDemo()
 
     const CanConfig& i_CanConfig = i_CanParser.getCanConfig();
     CanBitTiming i_CanTiming;
-    CanBitTiming::Result result;
+    CanBitTiming::Result arbitrationResult;
+    CanBitTiming::Result dataResult;
 
     // Set 500 kBaud and samplepoint 60%
-    // Use the smallest possible prescaler!
+    // Keep the nominal and data prescalers as close as possible.
     // Urgently read: https://netcult.ch/elmue/CANable%20Firmware%20Update
-    i_CanTiming.set(
-        false,
-        gk_Info.mk_Capability.fclk_can,
-        500000,
-        600
-    );
+    uint32_t arbitrationBaud = 500000;
+    uint32_t arbitrationSP = 600;
+    uint32_t dataBaud = 2000000;
+    uint32_t dataSP = 600;
+    const bool b_SetDataBitrate =
+        ENABLE_CAN_FD && (i_CanConfig.bitrate == 0 || i_CanConfig.fd == 1);
 
     if (i_CanConfig.bitrate != 0)   // overwrite if CAN config was passed
     {
@@ -202,24 +203,37 @@ void CandlelightDemo()
         printf("ABR: %7u bit/s, SP %.1f%%\n",
             i_CanConfig.bitrate,
             0.1*i_CanConfig.sample_point);
-        i_CanTiming.set(
-            false,
-            gk_Info.mk_Capability.fclk_can,
-            i_CanConfig.bitrate,
-            i_CanConfig.sample_point
-        );
+        arbitrationBaud = i_CanConfig.bitrate;
+        arbitrationSP = i_CanConfig.sample_point;
+
+        if (ENABLE_CAN_FD)
+        {
+            printf("DBR: %7u bit/s, SP %.1f%%\n",
+                i_CanConfig.dbitrate,
+                0.1*i_CanConfig.dsample_point);
+            if (i_CanConfig.fd == 1)
+            {
+                dataBaud = i_CanConfig.dbitrate;
+                dataSP = i_CanConfig.dsample_point;
+            }
+        }
     }
 
-    if (!i_CanTiming.calculate(result))
+    i_CanTiming.set(gk_Info.mk_Capability.fclk_can,
+                    arbitrationBaud, arbitrationSP, dataBaud, dataSP);
+
+    if (!i_CanTiming.calculate(arbitrationResult, dataResult))
     {
         OsLibrary::PrintConsole(RED, "CAN Timing not possible.\n");
         return;
     }
     OsLibrary::PrintConsole(BROWN, "\nCalculated params:\n");
     printf ("ABR: brp=%d, seg1=%d, seg2=%d baud=%d, SP=%d\n",
-         result.brp, result.seg1, result.seg2, result.actualBaud, result.actualSP);
+         arbitrationResult.brp, arbitrationResult.seg1, arbitrationResult.seg2,
+         arbitrationResult.actualBaud, arbitrationResult.actualSP);
 
-    u32_Error = gi_Candle.SetBitrate( false, result.brp, result.seg1, result.seg2, &s_Display );
+    u32_Error = gi_Candle.SetBitrate(false, arbitrationResult.brp,
+        arbitrationResult.seg1, arbitrationResult.seg2, &s_Display);
 
     if (u32_Error)
     {
@@ -230,54 +244,22 @@ void CandlelightDemo()
 
     // -----------------------------------------
 
-    // Optionally you can set a CAN FD data bitrate here.
-    // This will automatically enable CAN FD mode. GS_DevFlagCAN_FD is not required.
-    if (ENABLE_CAN_FD)
+    // Setting a CAN FD data bitrate automatically enables CAN FD mode.
+    if (b_SetDataBitrate)
     {
-        // Set 2 MBaud and samplepoint 60%
-        // Use the same prescaler as for nominal baudrate!
-        // Urgently read: https://netcult.ch/elmue/CANable%20Firmware%20Update
-        i_CanTiming.set(
-            true,
-            gk_Info.mk_Capability.fclk_can,
-            2000000,
-            600
-        );
+        printf ("DBR: brp=%d, seg1=%d, seg2=%d baud=%d, SP=%d\n",
+            dataResult.brp, dataResult.seg1, dataResult.seg2,
+            dataResult.actualBaud, dataResult.actualSP);
 
-        if (i_CanConfig.bitrate != 0)   // overwrite if CAN config was passed
+        u32_Error = gi_Candle.SetBitrate(true, dataResult.brp,
+            dataResult.seg1, dataResult.seg2, &s_Display);
+
+        if (u32_Error)
         {
-            printf("DBR: %7u bit/s, SP %.1f%%\n",
-                i_CanConfig.dbitrate,
-                0.1*i_CanConfig.dsample_point);
-            i_CanTiming.set(
-                true,
-                gk_Info.mk_Capability.fclk_can,
-                i_CanConfig.dbitrate,
-                i_CanConfig.dsample_point
-            );
+            OsLibrary::PrintConsole(RED, "Error setting data bitrate. %s\n", gi_Candle.FormatLastError(u32_Error).c_str());
+            return;
         }
-
-        // FD was not deconfigured in passed configuration
-        if (i_CanConfig.bitrate == 0 || i_CanConfig.fd == 1)
-        {
-            if (!i_CanTiming.calculate(result))
-            {
-                OsLibrary::PrintConsole(RED, "CAN Timing not possible.\n");
-                return;
-            }
-
-            printf ("DBR: brp=%d, seg1=%d, seg2=%d baud=%d, SP=%d\n",
-                result.brp, result.seg1, result.seg2, result.actualBaud, result.actualSP);
-
-            u32_Error = gi_Candle.SetBitrate( true, result.brp, result.seg1, result.seg2, &s_Display );
-
-            if (u32_Error)
-            {
-                OsLibrary::PrintConsole(RED, "Error setting data bitrate. %s\n", gi_Candle.FormatLastError(u32_Error).c_str());
-                return;
-            }
-            OsLibrary::PrintConsole(BROWN, "Set %s\n", s_Display.c_str());
-        }
+        OsLibrary::PrintConsole(BROWN, "Set %s\n", s_Display.c_str());
     }
 
     // -----------------------------------------
